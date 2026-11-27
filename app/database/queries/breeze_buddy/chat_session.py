@@ -9,6 +9,8 @@ opaque strings (matches the existing call_execution_config pattern).
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.schemas.breeze_buddy.chat import ChatChannel, ChatSenderType
+
 CHAT_SESSION_TABLE = "chat_session"
 CHAT_MESSAGE_TABLE = "chat_message"
 AGENT_SESSION_STATE_TABLE = "agent_session_state"
@@ -142,6 +144,20 @@ def get_chat_session_by_id_query(session_id: str) -> Tuple[str, List[Any]]:
         WHERE id = $1
     """
     return query, [session_id]
+
+
+def get_web_chat_session_by_id_query(session_id: str) -> Tuple[str, List[Any]]:
+    """A website or widget chat by id; no row for a chat on another channel.
+
+    The one loader of every website and widget route, so a WhatsApp chat
+    reads as not found there.
+    """
+    query = f"""
+        SELECT {_SESSION_COLUMNS}
+        FROM {CHAT_SESSION_TABLE}
+        WHERE id = $1 AND channel = $2
+    """
+    return query, [session_id, ChatChannel.WEB.value]
 
 
 def update_chat_session_after_turn_query(
@@ -321,9 +337,11 @@ def lock_claimed_chat_session_query(
 def list_idle_chat_sessions_query(
     cutoff: datetime,
     statuses: List[str],
+    channel: str,
     limit: int = 100,
 ) -> Tuple[str, List[Any]]:
-    """Sessions whose last_activity_at < cutoff and status ∈ statuses.
+    """Sessions on ``channel`` whose last_activity_at < cutoff and status ∈
+    statuses.
 
     Ordered ascending so the oldest are processed first by the sweeper.
     """
@@ -332,10 +350,11 @@ def list_idle_chat_sessions_query(
         FROM {CHAT_SESSION_TABLE}
         WHERE status = ANY($1)
           AND last_activity_at < $2
+          AND channel = $3
         ORDER BY last_activity_at ASC
-        LIMIT $3
+        LIMIT $4
     """
-    return query, [statuses, cutoff, limit]
+    return query, [statuses, cutoff, channel, limit]
 
 
 # -- conversational-log listing (CHAT_ANALYTICS_PLAN.md, Phase 1A) -----------
@@ -401,6 +420,12 @@ def _chat_session_filter_clauses(
     if date_to:
         conditions.append(f"created_at < ${i}")
         values.append(date_to)
+        i += 1
+
+    channel = filters.get("channel")
+    if channel:
+        conditions.append(f"channel = ${i}")
+        values.append(channel)
         i += 1
 
     return conditions, values, i
@@ -633,6 +658,11 @@ def list_chat_messages_for_session_query(
     (still ordered ascending) — used by the per-turn LLM-context replay
     where unbounded reads would scale with conversation length. ``None``
     returns the full log (used by transcript export and resume API).
+
+    The replay leaves out markers (activity lines) before the limit, so
+    markers never push a real line out of the window. Lines written before
+    sender_type existed have none and are kept. Website chats have no
+    markers, so their replay is unchanged.
     """
     if limit is None:
         query = f"""
@@ -650,12 +680,13 @@ def list_chat_messages_for_session_query(
             SELECT {_MESSAGE_COLUMNS}
             FROM {CHAT_MESSAGE_TABLE}
             WHERE session_id = $1
+              AND sender_type IS DISTINCT FROM $3
             ORDER BY idx DESC
             LIMIT $2
         ) recent
         ORDER BY idx ASC
     """
-    return query, [session_id, limit]
+    return query, [session_id, limit, ChatSenderType.ACTIVITY.value]
 
 
 # -- agent_session_state ------------------------------------------------------

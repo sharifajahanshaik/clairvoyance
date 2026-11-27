@@ -9,6 +9,9 @@ Date handling is identical to voice (``build_analytics_where_clause``):
 ``date_from``/``date_to`` are IST calendar dates, converted to UTC, with an
 inclusive ``date_to`` (``< next-day midnight``). Reuses ``convert_ist_to_utc``
 and ``is_uuid`` from the voice module so the two channels filter consistently.
+
+Website and widget chats only: the dashboard counts Buddy's agents, and a
+WhatsApp chat has none (the Inbox reads those).
 """
 
 from datetime import datetime, timedelta
@@ -18,6 +21,7 @@ from app.database.queries.breeze_buddy.analytics.analytics import (
     convert_ist_to_utc,
     is_uuid,
 )
+from app.schemas.breeze_buddy.chat import ChatChannel
 
 CHAT_SESSION_TABLE = "chat_session"
 CHAT_MESSAGE_TABLE = "chat_message"
@@ -33,7 +37,8 @@ def build_chat_analytics_where_clause(
     injected the caller's accessible reseller/merchant ids). Supports the same
     keys the voice builder does that apply to chat: date range, template_id
     (or ``template`` when it's a UUID), reseller(_id/_ids), merchant(_id/_ids),
-    status.
+    status. Always restricted to website and widget chats (see the module
+    docstring).
     """
     conditions: List[str] = []
     values: List[Any] = []
@@ -88,6 +93,9 @@ def build_chat_analytics_where_clause(
     if filters.get("status"):
         values.append(filters["status"])
         conditions.append(f"cs.status = ${len(values) + value_offset}")
+
+    values.append(ChatChannel.WEB.value)
+    conditions.append(f"cs.channel = ${len(values) + value_offset}")
 
     return conditions, values
 

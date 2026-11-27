@@ -29,13 +29,14 @@ from app.database.queries import run_parameterized_query, run_reader_query
 from app.database.queries.breeze_buddy.chat_session import (
     claim_chat_turn_query,
     count_chat_sessions_query,
-    create_chat_session_query,
     create_channel_chat_session_query,
+    create_chat_session_query,
     end_chat_session_query,
     flip_chat_session_channel_query,
     get_agent_session_state_query,
     get_chat_session_by_id_query,
     get_open_channel_chat_session_query,
+    get_web_chat_session_by_id_query,
     insert_chat_message_query,
     list_chat_messages_for_session_query,
     list_chat_sessions_query,
@@ -181,6 +182,23 @@ async def get_chat_session_by_id(session_id: str) -> Optional[ChatSession]:
         return decode_chat_session(row) if row else None
     except Exception as e:
         logger.error(f"Error fetching chat session {session_id}: {e}")
+        raise
+
+
+async def get_web_chat_session_by_id(session_id: str) -> Optional[ChatSession]:
+    """A website or widget chat by id, or None.
+
+    Every website and widget route loads its chat here, so a chat on
+    another channel (a WhatsApp chat) is not found there: those routes
+    never serve it, and a 404 does not reveal that it exists.
+    """
+    query, values = get_web_chat_session_by_id_query(session_id)
+    try:
+        result = await run_parameterized_query(query, values)
+        row = result[0] if result else None
+        return decode_chat_session(row) if row else None
+    except Exception as e:
+        logger.error(f"Error fetching web chat session {session_id}: {e}")
         raise
 
 
@@ -351,12 +369,15 @@ async def lock_claimed_chat_session_on_conn(
 async def list_idle_chat_sessions(
     cutoff: datetime,
     statuses: List[ChatSessionStatus],
+    channel: ChatChannel,
     limit: int = 100,
 ) -> List[ChatSession]:
-    """Find sessions whose last_activity_at < cutoff and status ∈ statuses."""
+    """Find sessions on ``channel`` whose last_activity_at < cutoff and
+    status ∈ statuses."""
     query, values = list_idle_chat_sessions_query(
         cutoff=cutoff,
         statuses=[s.value for s in statuses],
+        channel=channel.value,
         limit=limit,
     )
     try:
@@ -551,7 +572,9 @@ async def list_chat_messages_for_session(
     ``limit=None`` returns the full log (transcript / resume use). Pass
     a positive int to cap to the N most recent messages — used by the
     per-turn LLM-context replay so reads don't grow with conversation
-    length.
+    length. That replay leaves out markers (activity lines) before the
+    cap, so they never push a real line out of it; the full log keeps
+    them.
     """
     query, values = list_chat_messages_for_session_query(session_id, limit=limit)
     try:

@@ -58,7 +58,7 @@ from app.core.config.dynamic import CHAT_HISTORY_REPLAY_LIMIT
 from app.core.logger import logger
 from app.database.accessor.breeze_buddy.chat_session import (
     get_agent_session_state,
-    get_chat_session_by_id,
+    get_web_chat_session_by_id,
     list_chat_messages_for_session,
 )
 from app.database.accessor.breeze_buddy.credentials import (
@@ -195,8 +195,9 @@ async def run_chat_turn(
     On a missing / ended session or a missing template, yields a terminal
     ``error`` + ``turn_end`` instead of raising — the HTTP shell already
     pre-validates those, and the voice bridge has no HTTP status to map.
+    A WhatsApp chat reads as missing: it never runs a website turn.
     """
-    session = await get_chat_session_by_id(session_id)
+    session = await get_web_chat_session_by_id(session_id)
     if session is None:
         yield SSEEvent(
             event="error",
@@ -326,9 +327,10 @@ async def run_chat_approval_continuation(
     still-pending siblings unanswered), load agent_state + template_vars, then
     drive ``ChatAgent.run_approval_turn`` — which executes the approved call (or
     acknowledges the denial) and continues the LLM loop. The atomic claim +
-    sibling sweep already happened in :func:`claim_tool_approval`.
+    sibling sweep already happened in :func:`claim_tool_approval`. A
+    WhatsApp chat reads as missing, as in :func:`run_chat_turn`.
     """
-    session = await get_chat_session_by_id(session_id)
+    session = await get_web_chat_session_by_id(session_id)
     if session is None or session.status == ChatSessionStatus.ENDED:
         yield SSEEvent(
             event="error",

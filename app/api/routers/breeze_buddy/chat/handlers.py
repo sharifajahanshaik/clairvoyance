@@ -60,7 +60,7 @@ from app.database.accessor.breeze_buddy.chat_session import (
     create_chat_session,
     end_chat_session,
     get_agent_session_state,
-    get_chat_session_by_id,
+    get_web_chat_session_by_id,
     insert_chat_message,
     list_chat_messages_for_session,
     list_chat_sessions,
@@ -71,6 +71,7 @@ from app.database.accessor.breeze_buddy.chat_session import (
 from app.schemas import UserInfo
 from app.schemas.breeze_buddy.chat import (
     ApproveToolRequest,
+    ChatChannel,
     ChatEndedReason,
     ChatMessageRole,
     ChatSession,
@@ -295,8 +296,12 @@ def _render_initial_greeting(
 
 
 async def load_chat_session_or_404(session_id: str) -> ChatSession:
-    """Load a session row or raise 404. Used by route-layer pre-checks."""
-    session = await get_chat_session_by_id(session_id)
+    """Load a session row or raise 404. Used by route-layer pre-checks.
+
+    Website and widget chats only: a WhatsApp chat is not found here, so
+    these routes never run or show one, and a 404 does not reveal it.
+    """
+    session = await get_web_chat_session_by_id(session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -500,12 +505,7 @@ async def send_chat_message_handler(
     # rather than leaking the lock until the TTL elapses.
     lock_handed_off = False
     try:
-        fresh = await get_chat_session_by_id(session_id)
-        if fresh is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Chat session '{session_id}' not found",
-            )
+        fresh = await load_chat_session_or_404(session_id)
         if access_check is not None:
             access_check(fresh)
         if fresh.status == ChatSessionStatus.ENDED:
@@ -705,12 +705,7 @@ async def send_chat_intent_handler(
 
     lock_handed_off = False
     try:
-        fresh = await get_chat_session_by_id(session_id)
-        if fresh is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Chat session '{session_id}' not found",
-            )
+        fresh = await load_chat_session_or_404(session_id)
         if access_check is not None:
             access_check(fresh)
         if fresh.status == ChatSessionStatus.ENDED:
@@ -944,12 +939,7 @@ async def approve_chat_tool_handler(
 
     lock_handed_off = False
     try:
-        fresh = await get_chat_session_by_id(session_id)
-        if fresh is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Chat session '{session_id}' not found",
-            )
+        fresh = await load_chat_session_or_404(session_id)
         if access_check is not None:
             access_check(fresh)
         if fresh.status == ChatSessionStatus.ENDED:
@@ -1106,7 +1096,7 @@ async def end_chat_session_handler(
     # the response reports the *actual* ended_reason instead of pretending
     # the user ended a session that was, in fact, idle-timed-out.
     if ended_row is None:
-        ended_row = await get_chat_session_by_id(session_id)
+        ended_row = await get_web_chat_session_by_id(session_id)
 
     return EndChatSessionResponse(
         session_id=session_id,
@@ -1137,8 +1127,11 @@ async def list_chat_sessions_handler(
     assignments gets 403). A client ``merchant_id`` narrows within that scope
     — for admins it selects one workspace (kept by apply_hierarchical_filters);
     scoped users can't widen past their RBAC. All filtering happens in SQL.
+
+    Website and widget chats only: a WhatsApp chat has no agent, and the
+    Inbox lists it.
     """
-    filters: Dict[str, Any] = {}
+    filters: Dict[str, Any] = {"channel": ChatChannel.WEB.value}
     if template_id:
         filters["template_id"] = template_id
     if merchant_id:

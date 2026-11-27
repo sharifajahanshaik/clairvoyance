@@ -3,10 +3,11 @@
 A template with chat history cannot be deleted through the tenant endpoint:
 ``chat_session.template_id`` is ``ON DELETE RESTRICT`` and nothing deletes
 sessions. The purge removes the sessions first (``chat_message``,
-``agent_session_state``, ``chat_turn_metrics`` and ``tool_approvals`` cascade
-from the session) and then the template, in one transaction. Anything that
-would still point at the template afterwards — a widget_config, a call
-execution config, an in-flight lead — blocks the purge instead.
+``agent_session_state``, ``chat_turn_metrics`` and ``tool_approvals``
+cascade from the session) and then the template, in one
+transaction. Anything that would still point at the template afterwards — a
+widget_config, a call execution config, an in-flight lead — blocks the purge
+instead.
 """
 
 from __future__ import annotations

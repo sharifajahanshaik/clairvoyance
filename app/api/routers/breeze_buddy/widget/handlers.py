@@ -93,7 +93,7 @@ from app.database.accessor.breeze_buddy.chat_session import (
     flip_chat_session_to_chat,
     flip_chat_session_to_voice,
     get_agent_session_state,
-    get_chat_session_by_id,
+    get_web_chat_session_by_id,
     list_chat_messages_for_session,
     merge_client_context,
     upsert_agent_session_state_merge,
@@ -564,7 +564,7 @@ async def send_widget_message_handler(
     # Cheap pre-check before delegating — the chat handler will reload
     # the session under its own lock, but we want a clean 409 for
     # "voice is live" before the SSE stream opens.
-    session = await get_chat_session_by_id(session_id)
+    session = await get_web_chat_session_by_id(session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -627,7 +627,7 @@ async def send_widget_intent_handler(
         widget_config_id=cfg.id,
     )
 
-    session = await get_chat_session_by_id(session_id)
+    session = await get_web_chat_session_by_id(session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -689,7 +689,7 @@ async def transcribe_widget_audio_handler(
         widget_config_id=cfg.id,
     )
 
-    session = await get_chat_session_by_id(session_id)
+    session = await get_web_chat_session_by_id(session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -762,7 +762,7 @@ async def approve_widget_tool_handler(
         widget_config_id=cfg.id,
     )
 
-    session = await get_chat_session_by_id(session_id)
+    session = await get_web_chat_session_by_id(session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -807,7 +807,7 @@ async def cancel_widget_message_handler(
     cross-tenant cancel if we don't verify ``widget_config_id`` ownership
     here. One indexed SELECT << the LLM round-trip we're cancelling.
     """
-    session = await get_chat_session_by_id(session_id)
+    session = await get_web_chat_session_by_id(session_id)
     if session is None:
         # Session vanished — nothing to cancel; treat as success.
         return
@@ -854,7 +854,7 @@ async def update_widget_context_handler(
         widget_config_id=cfg.id,
     )
 
-    session = await get_chat_session_by_id(session_id)
+    session = await get_web_chat_session_by_id(session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -987,7 +987,7 @@ async def voice_connect_handler(
         )
 
     try:
-        session = await get_chat_session_by_id(session_id)
+        session = await get_web_chat_session_by_id(session_id)
         if session is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1213,7 +1213,7 @@ async def voice_end_handler(
         )
 
     try:
-        session = await get_chat_session_by_id(session_id)
+        session = await get_web_chat_session_by_id(session_id)
         if session is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1290,7 +1290,7 @@ async def end_widget_session_handler(session_id: str, ctx: WidgetSessionContext)
     """
     # Pre-check before locking — if voice is live, signal the bot first
     # so we don't deadlock with the bot's drain holding the lock.
-    session_pre = await get_chat_session_by_id(session_id)
+    session_pre = await get_web_chat_session_by_id(session_id)
     if session_pre is not None:
         assert_widget_session_ownership(session_pre, ctx)
     if session_pre and session_pre.current_channel == WidgetChannel.VOICE:
@@ -1468,7 +1468,7 @@ async def try_on_widget_handler(
         widget_config_id=cfg.id,
     )
 
-    session = await get_chat_session_by_id(session_id)
+    session = await get_web_chat_session_by_id(session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

@@ -51,7 +51,7 @@ from app.database.queries.breeze_buddy.evaluation_result import (
 )
 from app.schemas import LeadCallStatus, UserInfo, UserRole
 from app.schemas.breeze_buddy.analytics import AnalyticsFilters, AnalyticsOptions
-from app.schemas.breeze_buddy.chat import ChatSessionStatus
+from app.schemas.breeze_buddy.chat import ChatChannel, ChatSessionStatus
 from app.schemas.breeze_buddy.conversation_analysis import (
     ConversationChannel,
     ConversationEvaluationJob,
@@ -410,6 +410,38 @@ async def test_chat_context_uses_existing_accessors(
     list_messages.assert_awaited_once_with("session-id")
 
 
+async def test_a_chat_with_no_agent_is_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A WhatsApp chat has no template (its turns name the agent), so no
+    # job's agent matches it: it is skipped before its lines are read.
+    get_session = AsyncMock(
+        return_value=SimpleNamespace(
+            id="session-id",
+            reseller_id="reseller",
+            merchant_id="merchant",
+            template_id=None,
+            created_at=datetime.now(timezone.utc),
+            status=ChatSessionStatus.ENDED,
+            metadata={},
+        )
+    )
+    list_messages = AsyncMock()
+    monkeypatch.setattr(worker, "get_chat_session_by_id", get_session)
+    monkeypatch.setattr(worker, "list_chat_messages_for_session", list_messages)
+
+    context = await worker.get_analysis_context(
+        ConversationEvaluationJob(
+            source_id="session-id",
+            channel=ConversationChannel.CHAT,
+            template_id=TEMPLATE_ID,
+        )
+    )
+
+    assert context is None
+    list_messages.assert_not_awaited()
+
+
 async def test_queue_job_is_evaluated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -678,11 +710,8 @@ async def test_completion_enqueues_source_identity(
         "CHAT_SESSION_END_TIMEOUT_SECONDS",
         AsyncMock(return_value=3600),
     )
-    monkeypatch.setattr(
-        chat_cleanup,
-        "list_idle_chat_sessions",
-        AsyncMock(return_value=[SimpleNamespace(id="session-id")]),
-    )
+    idle_sessions = AsyncMock(return_value=[SimpleNamespace(id="session-id")])
+    monkeypatch.setattr(chat_cleanup, "list_idle_chat_sessions", idle_sessions)
     monkeypatch.setattr(
         chat_cleanup, "end_chat_session", AsyncMock(return_value=chat_result)
     )
@@ -694,6 +723,10 @@ async def test_completion_enqueues_source_identity(
 
     await chat_cleanup.end_idle_chat_sessions()
 
+    # The sweep ends website and widget chats only: a WhatsApp chat closes by
+    # its own rules.
+    assert idle_sessions.await_args is not None
+    assert idle_sessions.await_args.kwargs["channel"] is ChatChannel.WEB
     chat_enqueue.assert_awaited_once_with(
         "session-id",
         ConversationChannel.CHAT,

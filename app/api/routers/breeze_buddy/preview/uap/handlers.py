@@ -21,7 +21,7 @@ from app.crm.preview.uap.contracts import (
     patch_attempt,
     set_preferred_agent,
 )
-from app.database.accessor.breeze_buddy.chat_session import get_chat_session_by_id
+from app.database.accessor.breeze_buddy.chat_session import get_web_chat_session_by_id
 from app.database.accessor.breeze_buddy.credentials import get_all_credentials
 from app.schemas.breeze_buddy.chat import ChatSession, ChatSessionStatus
 from app.services.preview.uap import api as uap_api, ledger
@@ -348,8 +348,9 @@ class Scope:
 
 async def _scope(session_id: str, *, need_customer: bool = True) -> Scope:
     """Fail closed: unknown or ended session, template without a merchant,
-    or (when needed) no customer bound → refused with the honest reason."""
-    session = await get_chat_session_by_id(session_id)
+    or (when needed) no customer bound → refused with the honest reason.
+    A WhatsApp chat is unknown here: these routes serve website chats."""
+    session = await get_web_chat_session_by_id(session_id)
     if session is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Unknown chat session")
     if session.status != ChatSessionStatus.ACTIVE:

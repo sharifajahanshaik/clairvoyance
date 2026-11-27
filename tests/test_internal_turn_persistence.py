@@ -323,7 +323,7 @@ async def _drive_run_chat_turn(monkeypatch, *, internal: bool) -> Dict[str, Any]
         return
         yield  # pragma: no cover — makes this an async generator
 
-    monkeypatch.setattr(turn_core, "get_chat_session_by_id", _get_session)
+    monkeypatch.setattr(turn_core, "get_web_chat_session_by_id", _get_session)
     monkeypatch.setattr(turn_core, "get_template_by_id_cached", _get_template)
     monkeypatch.setattr(turn_core, "resolve_dangling_approvals", _resolve)
     monkeypatch.setattr(turn_core, "CHAT_HISTORY_REPLAY_LIMIT", _history_limit)

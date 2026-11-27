@@ -93,6 +93,17 @@ def test_list_query_single_reseller_and_merchant_forms():
     assert values == ["r1", "m1", 10, 0]
 
 
+def test_list_query_channel_filter_takes_the_next_placeholder():
+    # The log rail passes channel='web': a WhatsApp chat has no agent.
+    query, values = list_chat_sessions_query(
+        {"reseller_id": "r1", "channel": "web"}, limit=10, offset=0
+    )
+    assert "reseller_id = $1" in query
+    assert "channel = $2" in query
+    assert "LIMIT $3 OFFSET $4" in query
+    assert values == ["r1", "web", 10, 0]
+
+
 def test_count_query_mirrors_filters_without_pagination():
     filters = {"reseller_ids": ["r1"], "template_id": "tid"}
     query, values = count_chat_sessions_query(filters)
@@ -362,8 +373,9 @@ def test_chat_analytics_where_clause_filters_and_placeholders():
         "cs.template_id = $1::UUID",
         "cs.reseller_id = ANY($2)",
         "cs.status = $3",
+        "cs.channel = $4",
     ]
-    assert values == ["tid", ["r1"], "ENDED"]
+    assert values == ["tid", ["r1"], "ENDED", "web"]
 
 
 def test_chat_analytics_where_clause_date_to_is_inclusive():
@@ -372,14 +384,18 @@ def test_chat_analytics_where_clause_date_to_is_inclusive():
     conditions, values = build_chat_analytics_where_clause(
         {"date_from": date(2026, 6, 1), "date_to": date(2026, 6, 2)}
     )
-    assert conditions == ["cs.created_at >= $1", "cs.created_at < $2"]
-    assert all(isinstance(v, datetime) for v in values)
+    assert conditions[:2] == ["cs.created_at >= $1", "cs.created_at < $2"]
+    assert all(isinstance(v, datetime) for v in values[:2])
     assert values[1] - values[0] == timedelta(days=2)
 
 
-def test_chat_analytics_where_clause_empty_filters():
-    conditions, values = build_chat_analytics_where_clause({})
-    assert conditions == [] and values == []
+def test_chat_analytics_counts_website_and_widget_chats_only():
+    # The dashboard counts Buddy's agents; a WhatsApp chat has none.
+    assert build_chat_analytics_where_clause({}) == (["cs.channel = $1"], ["web"])
+    assert build_chat_analytics_where_clause({}, value_offset=2) == (
+        ["cs.channel = $3"],
+        ["web"],
+    )
 
 
 def test_chat_summary_query_aggregate_shape():
@@ -420,7 +436,7 @@ def test_chat_summary_query_aggregate_shape():
         assert alias in query, f"summary query no longer exposes {alias}"
     # Session-level aggregates must not be computed across the message join.
     assert "percentile_cont" in query
-    assert values == []
+    assert values == ["web"]
 
 
 def test_chat_summary_query_group_by_template():
@@ -430,7 +446,8 @@ def test_chat_summary_query_group_by_template():
     assert "cs.template_id::text AS template_id" in query
     assert "GROUP BY cs.template_id" in query
     assert "cs.template_id = $1::UUID" in query
-    assert values == ["tid"]
+    assert "cs.channel = $2" in query
+    assert values == ["tid", "web"]
     # The grouped branch reads all of these with a hard `row[...]` subscript,
     # so a dropped alias is a 500 rather than a zero. It has its own SELECT
     # list, so passing the ungrouped test above says nothing about it.

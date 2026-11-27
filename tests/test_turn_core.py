@@ -84,7 +84,7 @@ async def test_missing_session_yields_error_and_turn_end(monkeypatch):
     async def _none(session_id):
         return None
 
-    monkeypatch.setattr(tc, "get_chat_session_by_id", _none)
+    monkeypatch.setattr(tc, "get_web_chat_session_by_id", _none)
     events = await _collect(run_then(tc, session_id="missing"))
     assert [e.event for e in events] == ["error", "turn_end"]
     assert events[0].data["code"] == "session_not_found"
@@ -100,7 +100,7 @@ async def test_ended_session_yields_error_and_turn_end(monkeypatch):
             metadata={},
         )
 
-    monkeypatch.setattr(tc, "get_chat_session_by_id", _ended)
+    monkeypatch.setattr(tc, "get_web_chat_session_by_id", _ended)
     events = await _collect(run_then(tc, session_id="s"))
     assert [e.event for e in events] == ["error", "turn_end"]
     assert events[0].data["code"] == "session_ended"
@@ -113,7 +113,7 @@ async def test_missing_template_yields_error(monkeypatch):
     async def _no_template(template_id):
         return None
 
-    monkeypatch.setattr(tc, "get_chat_session_by_id", _session)
+    monkeypatch.setattr(tc, "get_web_chat_session_by_id", _session)
     monkeypatch.setattr(tc, "get_template_by_id_cached", _no_template)
     events = await _collect(run_then(tc, session_id="s"))
     assert [e.event for e in events] == ["error", "turn_end"]
@@ -127,7 +127,7 @@ async def test_supersede_events_ride_first(monkeypatch):
     async def _template(template_id):
         return SimpleNamespace(id="t1")
 
-    monkeypatch.setattr(tc, "get_chat_session_by_id", _session)
+    monkeypatch.setattr(tc, "get_web_chat_session_by_id", _session)
     monkeypatch.setattr(tc, "get_template_by_id_cached", _template)
     _patch_common(
         monkeypatch,
@@ -152,7 +152,7 @@ async def test_delegates_to_chat_agent_when_no_pending(monkeypatch):
     async def _template(template_id):
         return SimpleNamespace(id="t1")
 
-    monkeypatch.setattr(tc, "get_chat_session_by_id", _session)
+    monkeypatch.setattr(tc, "get_web_chat_session_by_id", _session)
     monkeypatch.setattr(tc, "get_template_by_id_cached", _template)
     _patch_common(
         monkeypatch,

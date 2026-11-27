@@ -1,7 +1,8 @@
 """Idle chat-session cleanup task.
 
 Marks ACTIVE/IDLE rows whose ``last_activity_at`` is past
-``CHAT_SESSION_END_TIMEOUT_SECONDS`` as ENDED. Registered with the global
+``CHAT_SESSION_END_TIMEOUT_SECONDS`` as ENDED. Website and widget chats
+only: a WhatsApp chat closes by its own rules. Registered with the global
 ``BackgroundTaskScheduler`` whose distributed Redis lock keeps the sweep
 single-pod-per-tick. UPDATE is idempotent (``WHERE status <> 'ENDED'``), so
 duplicate runs from a botched lock acquire are safe.
@@ -21,7 +22,11 @@ from app.database.accessor.breeze_buddy.chat_session import (
     end_chat_session,
     list_idle_chat_sessions,
 )
-from app.schemas.breeze_buddy.chat import ChatEndedReason, ChatSessionStatus
+from app.schemas.breeze_buddy.chat import (
+    ChatChannel,
+    ChatEndedReason,
+    ChatSessionStatus,
+)
 from app.schemas.breeze_buddy.conversation_analysis import ConversationChannel
 from app.services.redis.locks import (
     SESSION_LOCK_TTL_SECONDS,
@@ -67,6 +72,7 @@ async def end_idle_chat_sessions() -> None:
         stale = await list_idle_chat_sessions(
             cutoff=cutoff,
             statuses=[ChatSessionStatus.ACTIVE, ChatSessionStatus.IDLE],
+            channel=ChatChannel.WEB,
             limit=_SWEEP_BATCH_SIZE,
         )
     except Exception as exc:
