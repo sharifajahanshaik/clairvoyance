@@ -18,11 +18,16 @@ _SESSION_COLUMNS = """
     id, template_id, reseller_id, merchant_id,
     status, outcome, current_node, metadata,
     current_channel, voice_lead_id,
-    created_at, last_activity_at, ended_at, ended_reason
+    created_at, last_activity_at, ended_at, ended_reason,
+    channel, binding_id, customer_id, customer_address, enrollment_id,
+    assignee_user_id, waiting_since, answered_upto_idx,
+    turn_claim, turn_claimed_until
 """
 
 _MESSAGE_COLUMNS = """
-    session_id, idx, role, content, content_blocks, ui_blocks, created_at
+    session_id, idx, role, content, content_blocks, ui_blocks, created_at,
+    sender_type, sender_user_id, provider_message_id, message_id,
+    taken_by_run
 """
 
 _AGENT_STATE_COLUMNS = """
@@ -54,6 +59,80 @@ def create_chat_session_query(
         RETURNING {_SESSION_COLUMNS}
     """
     return query, [template_id, reseller_id, merchant_id, metadata_json]
+
+
+def create_channel_chat_session_query(
+    reseller_id: str,
+    merchant_id: str,
+    binding_id: str,
+    customer_id: Optional[str],
+    customer_address: str,
+    channel: str,
+    metadata_json: str,
+) -> Tuple[str, List[Any]]:
+    """Open a chat for her on one of our numbers on a channel, returning the
+    full row.
+
+    No template: the agent node puts its agent in metadata. Returns no row
+    when she already has an open chat on that number (a racing writer
+    opened it first): chat_session_open_channel_chat_uq allows one, and the
+    caller reads that one instead of failing.
+    """
+    query = f"""
+        INSERT INTO {CHAT_SESSION_TABLE} (
+            reseller_id, merchant_id, binding_id, customer_id,
+            customer_address, channel, metadata
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+        ON CONFLICT (merchant_id, binding_id, customer_address)
+            WHERE binding_id IS NOT NULL AND status <> 'ENDED'
+            DO NOTHING
+        RETURNING {_SESSION_COLUMNS}
+    """
+    return query, [
+        reseller_id,
+        merchant_id,
+        binding_id,
+        customer_id,
+        customer_address,
+        channel,
+        metadata_json,
+    ]
+
+
+def get_open_channel_chat_session_query(
+    channel: str, merchant_id: str, binding_id: str, customer_address: str
+) -> Tuple[str, List[Any]]:
+    """Her open chat on one of our numbers on a channel (at most one, by the
+    unique index)."""
+    query = f"""
+        SELECT {_SESSION_COLUMNS}
+        FROM {CHAT_SESSION_TABLE}
+        WHERE channel = $1 AND merchant_id = $2 AND binding_id = $3
+          AND customer_address = $4 AND status <> 'ENDED'
+    """
+    return query, [channel, merchant_id, binding_id, customer_address]
+
+
+def lock_chat_session_query(session_id: str) -> Tuple[str, List[Any]]:
+    """Hold the chat's row lock until the transaction ends.
+
+    Every writer that numbers a line takes it first, so two writers never
+    read the same MAX(idx). It must be its own statement: a statement's
+    snapshot is taken before it waits, so a lock taken inside the INSERT
+    would still read the MAX from before the other writer committed.
+
+    NO KEY UPDATE: line writers and the reply's claim (an UPDATE of the
+    chat row) exclude each other, while inserts that only reference the
+    chat (its approvals, metrics) do not wait for it.
+    """
+    query = f"""
+        SELECT id
+        FROM {CHAT_SESSION_TABLE}
+        WHERE id = $1
+        FOR NO KEY UPDATE
+    """
+    return query, [session_id]
 
 
 def get_chat_session_by_id_query(session_id: str) -> Tuple[str, List[Any]]:
@@ -132,6 +211,111 @@ def update_chat_session_outcome_query(
         RETURNING outcome
     """
     return query, [session_id, outcome]
+
+
+def update_chat_session_answered_upto_idx_query(
+    session_id: str, answered_upto_idx: int
+) -> Tuple[str, List[Any]]:
+    """Move the chat's "answered up to" mark forward, never back.
+
+    GREATEST: a late writer cannot undo the mark a newer one already moved.
+    """
+    query = f"""
+        UPDATE {CHAT_SESSION_TABLE}
+        SET answered_upto_idx = GREATEST(answered_upto_idx, $2)
+        WHERE id = $1
+    """
+    return query, [session_id, answered_upto_idx]
+
+
+def update_chat_session_enrollment_id_query(
+    session_id: str, enrollment_id: Optional[str]
+) -> Tuple[str, List[Any]]:
+    """Name the run driving the chat now (NULL: none)."""
+    query = f"""
+        UPDATE {CHAT_SESSION_TABLE}
+        SET enrollment_id = $2
+        WHERE id = $1
+    """
+    return query, [session_id, enrollment_id]
+
+
+# -- the reply's claim (migration 091) ----------------------------------------
+#
+# One live reply per chat. turn_claim is the claim number and fences every
+# later write: a pod that stalled past its hold and lost the chat to a newer
+# claim renews, saves and releases nothing.
+
+
+def claim_chat_turn_query(session_id: str, hold_seconds: int) -> Tuple[str, List[Any]]:
+    """Claim the chat for one reply: the next claim number and a hold.
+
+    One conditional UPDATE, only while the chat is open and no live claim
+    holds it. Two claims at once serialize on the row, and the second
+    re-reads the first's hold once it commits, so exactly one returns its
+    number; the other returns no row.
+    """
+    query = f"""
+        UPDATE {CHAT_SESSION_TABLE}
+        SET turn_claim = turn_claim + 1,
+            turn_claimed_until = now() + make_interval(secs => $2)
+        WHERE id = $1
+          AND status <> 'ENDED'
+          AND (turn_claimed_until IS NULL OR turn_claimed_until < now())
+        RETURNING turn_claim
+    """
+    return query, [session_id, hold_seconds]
+
+
+def renew_chat_turn_claim_query(
+    session_id: str, turn_claim: int, hold_seconds: int
+) -> Tuple[str, List[Any]]:
+    """Extend the hold under the pod's claim number.
+
+    No row when the claim was lost. A released claim is not renewed either:
+    a renewal landing just after the release would hold the chat again, and
+    the reply's re-check could not claim it for her newer line.
+    """
+    query = f"""
+        UPDATE {CHAT_SESSION_TABLE}
+        SET turn_claimed_until = now() + make_interval(secs => $3)
+        WHERE id = $1 AND turn_claim = $2 AND turn_claimed_until IS NOT NULL
+        RETURNING turn_claim
+    """
+    return query, [session_id, turn_claim, hold_seconds]
+
+
+def release_chat_turn_claim_query(
+    session_id: str, turn_claim: int
+) -> Tuple[str, List[Any]]:
+    """Clear the hold under the pod's claim number. No row when the claim
+    was lost: the newer claim's hold stays."""
+    query = f"""
+        UPDATE {CHAT_SESSION_TABLE}
+        SET turn_claimed_until = NULL
+        WHERE id = $1 AND turn_claim = $2
+        RETURNING turn_claim
+    """
+    return query, [session_id, turn_claim]
+
+
+def lock_claimed_chat_session_query(
+    session_id: str, turn_claim: int
+) -> Tuple[str, List[Any]]:
+    """Lock the chat row, only while ``turn_claim`` is still its claim.
+
+    The save's first statement: once it returns the row, no newer claim
+    can land until the transaction ends. A claim committed while this
+    waited on the row is seen (the lock re-reads the row), so it returns no
+    row then.
+    """
+    query = f"""
+        SELECT {_SESSION_COLUMNS}
+        FROM {CHAT_SESSION_TABLE}
+        WHERE id = $1 AND turn_claim = $2
+        FOR NO KEY UPDATE
+    """
+    return query, [session_id, turn_claim]
 
 
 def list_idle_chat_sessions_query(
@@ -342,12 +526,26 @@ def insert_chat_message_query(
     content: Optional[str],
     content_blocks_json: Optional[str] = None,
     ui_blocks_json: Optional[str] = None,
+    *,
+    sender_type: Optional[str] = None,
+    sender_user_id: Optional[str] = None,
+    provider_message_id: Optional[str] = None,
+    message_id: Optional[str] = None,
+    created_at: Optional[datetime] = None,
 ) -> Tuple[str, List[Any]]:
     """Insert one message with auto-allocated idx (per-session monotonic).
 
-    Idx allocation is a subquery on chat_message itself, so the INSERT
-    is atomic. Combined with the per-session Redis lock and the
-    (session_id, idx) PK, duplicates are impossible.
+    idx is MAX + 1 over the chat's lines, so the caller runs this after
+    ``lock_chat_session_query`` in the same transaction: her lines (the
+    event worker) and Buddy's (a turn) are written by different processes,
+    and the per-session Redis lock covers only Buddy's.
+
+    A line names Meta's id for her message or our send record, never both.
+    A repeat of either in the chat inserts nothing and returns no row; every
+    other conflict still raises. ``created_at`` defaults to this
+    statement's start, after the lock, so a line that waited for the chat
+    is not stamped before the line it waited for; her lines pass WhatsApp's
+    own time.
 
     ``content_blocks_json`` is the canonical Anthropic content array
     serialised to a JSON string. When supplied, the loader's history
@@ -358,9 +556,25 @@ def insert_chat_message_query(
     serialised to a JSON string. Consumed only by the widget resume
     path to repaint Tiles/Carousels; the LLM never sees this column.
     """
+    if provider_message_id is not None:
+        on_conflict = """
+            ON CONFLICT (session_id, provider_message_id)
+                WHERE provider_message_id IS NOT NULL
+                DO NOTHING
+        """
+    elif message_id is not None:
+        on_conflict = """
+            ON CONFLICT (session_id, message_id)
+                WHERE message_id IS NOT NULL
+                DO NOTHING
+        """
+    else:
+        on_conflict = ""
     query = f"""
         INSERT INTO {CHAT_MESSAGE_TABLE} (
-            session_id, idx, role, content, content_blocks, ui_blocks
+            session_id, idx, role, content, content_blocks, ui_blocks,
+            sender_type, sender_user_id, provider_message_id, message_id,
+            created_at
         )
         VALUES (
             $1,
@@ -370,11 +584,43 @@ def insert_chat_message_query(
                  WHERE session_id = $1),
                 0
             ),
-            $2, $3, $4::jsonb, $5::jsonb
+            $2, $3, $4::jsonb, $5::jsonb,
+            $6, $7, $8, $9::uuid,
+            COALESCE($10::timestamptz, statement_timestamp())
         )
+        {on_conflict}
         RETURNING {_MESSAGE_COLUMNS}
     """
-    return query, [session_id, role, content, content_blocks_json, ui_blocks_json]
+    return query, [
+        session_id,
+        role,
+        content,
+        content_blocks_json,
+        ui_blocks_json,
+        sender_type,
+        sender_user_id,
+        provider_message_id,
+        message_id,
+        created_at,
+    ]
+
+
+def mark_chat_message_taken_query(
+    session_id: str, provider_message_id: str, run_id: str
+) -> Tuple[str, List[Any]]:
+    """Mark her line as taken by another workflow's run, so Buddy skips it.
+
+    The first run to take the line keeps it: another run's mark changes
+    nothing and returns no row. The same run marking again returns the line.
+    """
+    query = f"""
+        UPDATE {CHAT_MESSAGE_TABLE}
+        SET taken_by_run = $3
+        WHERE session_id = $1 AND provider_message_id = $2
+          AND (taken_by_run IS NULL OR taken_by_run = $3)
+        RETURNING {_MESSAGE_COLUMNS}
+    """
+    return query, [session_id, provider_message_id, run_id]
 
 
 def list_chat_messages_for_session_query(

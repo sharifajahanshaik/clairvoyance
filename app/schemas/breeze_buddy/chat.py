@@ -1,7 +1,7 @@
 """Pydantic models for chat (text-mode) sessions and their messages.
 
-Mirror the chat_session and chat_message tables (migration 026).
-Outcome reuses the voice outcome convention (free-form string), so
+Mirror the chat_session and chat_message tables (migrations 026, 087,
+091). Outcome reuses the voice outcome convention (free-form string), so
 analytics over voice + chat use the same field semantics.
 """
 
@@ -34,6 +34,46 @@ class ChatEndedReason(str, Enum):
 
     USER_ENDED = "user_ended"
     IDLE_TIMEOUT = "idle_timeout"
+    # Allowed since migration 087: her reply window ran out, a teammate took
+    # the chat, or Buddy moved to another number.
+    WINDOW_CLOSED = "window_closed"
+    TAKEN_OVER = "taken_over"
+    BINDING_CHANGED = "binding_changed"
+    # Migration 091: a teammate resolved a WhatsApp chat after a handoff...
+    RESOLVED = "resolved"
+    # ...or its session ran out: her last message is older than the agent
+    # node's expire_after_minutes.
+    EXPIRED = "expired"
+
+
+class ChatChannel(str, Enum):
+    """The surface a chat talks on (``chat_session.channel``, migration 087).
+
+    Not ``WidgetChannel``: that says whether a widget conversation is in chat
+    or voice right now, and changes; this never changes for a chat. The
+    column has no CHECK (vocabulary lives in code), so rows decode it as a
+    plain string.
+    """
+
+    WEB = "web"
+    WHATSAPP = "whatsapp"
+
+
+class ChatSenderType(str, Enum):
+    """Who wrote a chat line (``chat_message.sender_type``, migration 091).
+
+    ``role`` stays user | assistant for the chat engine. Buddy, a teammate
+    and the workflow all write as assistant; this tells them apart. The
+    column has no CHECK (vocabulary lives in code), and rows decode into
+    this enum as status and ended_reason do, so a new word is added here
+    before any writer writes it.
+    """
+
+    CUSTOMER = "customer"
+    BOT = "bot"
+    HUMAN = "human"
+    WORKFLOW = "workflow"
+    ACTIVITY = "activity"
 
 
 class WidgetChannel(str, Enum):
@@ -110,7 +150,9 @@ class ChatSession(BaseModel):
     """
 
     id: str
-    template_id: str
+    # NULL for a WhatsApp chat, whose agent is in metadata (migration 091).
+    # A website or widget chat always has one.
+    template_id: Optional[str]
     reseller_id: str
     merchant_id: Optional[str] = None
     status: ChatSessionStatus = ChatSessionStatus.ACTIVE
@@ -123,6 +165,24 @@ class ChatSession(BaseModel):
     last_activity_at: Optional[datetime] = None
     ended_at: Optional[datetime] = None
     ended_reason: Optional[ChatEndedReason] = None
+    # A ChatChannel word (migration 087).
+    channel: str = ChatChannel.WEB.value
+    # A WhatsApp chat (migration 091): our number, her customer, her id on
+    # the channel (E.164 phone or Meta's business-scoped user id) and the
+    # run whose agent node holds the chat. Who answers is read from status,
+    # assignee_user_id and waiting_since. All NULL on website and widget
+    # chats.
+    binding_id: Optional[str] = None
+    customer_id: Optional[str] = None
+    customer_address: Optional[str] = None
+    enrollment_id: Optional[str] = None
+    assignee_user_id: Optional[str] = None
+    waiting_since: Optional[datetime] = None
+    answered_upto_idx: Optional[int] = None
+    # The reply's claim (migration 091): its number, one more per claim, and
+    # its hold. A reply is running while turn_claimed_until is later than now.
+    turn_claim: int = 0
+    turn_claimed_until: Optional[datetime] = None
 
 
 class ChatMessage(BaseModel):
@@ -150,6 +210,15 @@ class ChatMessage(BaseModel):
     content_blocks: Optional[List[Dict[str, Any]]] = None
     ui_blocks: Optional[List[Dict[str, Any]]] = None
     created_at: Optional[datetime] = None
+    # Migration 091. sender_type is NULL on lines written before it. provider_message_id is Meta's id for her message,
+    # message_id our crm_message send record for a line we sent.
+    # taken_by_run is the other workflow's run that took her message;
+    # Buddy's replies skip such lines.
+    sender_type: Optional[ChatSenderType] = None
+    sender_user_id: Optional[str] = None
+    provider_message_id: Optional[str] = None
+    message_id: Optional[str] = None
+    taken_by_run: Optional[str] = None
 
 
 class AgentSessionState(BaseModel):
@@ -388,7 +457,9 @@ class ChatTranscriptResponse(BaseModel):
     """Body of ``GET /session/{id}/transcript`` — read-only transcript export."""
 
     session_id: str
-    template_id: str
+    # Optional since migration 091 (a WhatsApp chat has none); a website
+    # chat always has one.
+    template_id: Optional[str]
     status: ChatSessionStatus
     messages: List[ChatMessage]
     turn_metrics: List[ChatTurnMetrics] = Field(
@@ -413,7 +484,8 @@ class ChatSessionSummary(BaseModel):
     """
 
     id: str
-    template_id: str
+    # NULL for a WhatsApp chat (migration 091).
+    template_id: Optional[str]
     reseller_id: str
     merchant_id: Optional[str] = None
     status: ChatSessionStatus

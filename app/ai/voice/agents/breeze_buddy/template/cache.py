@@ -32,12 +32,19 @@ def _key(template_id: str) -> str:
     return f"{_KEY_PREFIX}{template_id}"
 
 
-async def get_template_by_id_cached(template_id: str) -> Optional[TemplateModel]:
+async def get_template_by_id_cached(
+    template_id: Optional[str],
+) -> Optional[TemplateModel]:
     """Return the cached template or fetch + cache on miss.
 
     Falls through to the DB unconditionally if Redis is unconfigured or
     misbehaving — the cache is best-effort, never load-bearing.
+
+    ``None`` finds nothing: a WhatsApp chat has no template (migration 091),
+    so a website route handed one answers as for a missing template.
     """
+    if template_id is None:
+        return None
     if not is_redis_configured():
         return await _db_get_template_by_id(template_id)
 

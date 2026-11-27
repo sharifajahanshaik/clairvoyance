@@ -3,13 +3,21 @@
 Calls into queries/breeze_buddy/chat_session.py for SQL and
 decoder/breeze_buddy/chat_session.py for row → Pydantic.
 JSON serialization for JSONB columns happens here.
+
+The ``*_on_conn`` accessors run on a caller's connection, inside its
+transaction (as wallets.py does for merchants): the WhatsApp reply saves
+its crm_message rows, Buddy's lines, the mark and the release in one
+transaction, fenced by ``lock_claimed_chat_session_on_conn``.
 """
 
 import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+import asyncpg
+
 from app.core.logger import logger
+from app.database import db_connection
 from app.database.decoder.breeze_buddy.chat_session import (
     decode_agent_session_state,
     decode_chat_message,
@@ -19,29 +27,41 @@ from app.database.decoder.breeze_buddy.chat_session import (
 )
 from app.database.queries import run_parameterized_query, run_reader_query
 from app.database.queries.breeze_buddy.chat_session import (
+    claim_chat_turn_query,
     count_chat_sessions_query,
     create_chat_session_query,
+    create_channel_chat_session_query,
     end_chat_session_query,
     flip_chat_session_channel_query,
     get_agent_session_state_query,
     get_chat_session_by_id_query,
+    get_open_channel_chat_session_query,
     insert_chat_message_query,
     list_chat_messages_for_session_query,
     list_chat_sessions_query,
     list_chat_turn_metrics_for_session_query,
     list_idle_chat_sessions_query,
+    lock_chat_session_query,
+    lock_claimed_chat_session_query,
+    mark_chat_message_taken_query,
     merge_client_context_query,
     record_chat_turn_metrics_query,
+    release_chat_turn_claim_query,
+    renew_chat_turn_claim_query,
     set_chat_session_voice_lead_query,
     update_chat_session_after_turn_query,
+    update_chat_session_answered_upto_idx_query,
+    update_chat_session_enrollment_id_query,
     update_chat_session_outcome_query,
     upsert_agent_session_state_merge_query,
     upsert_agent_session_state_query,
 )
 from app.schemas.breeze_buddy.chat import (
     AgentSessionState,
+    ChatChannel,
     ChatMessage,
     ChatMessageRole,
+    ChatSenderType,
     ChatSession,
     ChatSessionStatus,
     ChatSessionSummary,
@@ -79,6 +99,77 @@ async def create_chat_session(
         return None
     except Exception as e:
         logger.error(f"Error creating chat session for template {template_id}: {e}")
+        raise
+
+
+async def create_channel_chat_session(
+    channel: ChatChannel,
+    reseller_id: str,
+    merchant_id: str,
+    binding_id: str,
+    customer_address: str,
+    customer_id: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Optional[ChatSession]:
+    """Open an ACTIVE chat for her on one of our numbers on a channel
+    (WhatsApp today; any channel whose chats live on a number we hold).
+
+    ``customer_address`` is her id on the channel: on WhatsApp, her phone in
+    E.164 or Meta's business-scoped user id. The chat has no template; the
+    agent node puts its agent in metadata. A website chat has a template and
+    no number, so it opens with ``create_chat_session`` (a ValueError here).
+    Returns None when she already has an open chat on that number (a racing
+    writer opened it first); read it with ``get_open_channel_chat_session``.
+    """
+    if channel is ChatChannel.WEB:
+        raise ValueError("a website chat opens with create_chat_session")
+    query, values = create_channel_chat_session_query(
+        reseller_id=reseller_id,
+        merchant_id=merchant_id,
+        binding_id=binding_id,
+        customer_id=customer_id,
+        customer_address=customer_address,
+        channel=channel.value,
+        metadata_json=json.dumps(metadata or {}),
+    )
+    try:
+        result = await run_parameterized_query(query, values)
+        row = result[0] if result else None
+        session = decode_chat_session(row) if row else None
+        if session:
+            logger.info(
+                f"Created {channel.value} chat session {session.id} "
+                f"(merchant={merchant_id}, binding={binding_id})"
+            )
+        return session
+    except Exception as e:
+        logger.error(
+            f"Error creating {channel.value} chat session (merchant={merchant_id}, "
+            f"binding={binding_id}): {e}"
+        )
+        raise
+
+
+async def get_open_channel_chat_session(
+    channel: ChatChannel, merchant_id: str, binding_id: str, customer_address: str
+) -> Optional[ChatSession]:
+    """Her open chat on one of our numbers on a channel, or None.
+
+    Open means not ENDED. A chat past its quiet limit is still returned: the
+    caller decides whether to end it before opening a new one.
+    """
+    query, values = get_open_channel_chat_session_query(
+        channel.value, merchant_id, binding_id, customer_address
+    )
+    try:
+        result = await run_parameterized_query(query, values)
+        row = result[0] if result else None
+        return decode_chat_session(row) if row else None
+    except Exception as e:
+        logger.error(
+            f"Error fetching the open {channel.value} chat (merchant={merchant_id}, "
+            f"binding={binding_id}): {e}"
+        )
         raise
 
 
@@ -158,6 +249,105 @@ async def update_chat_session_outcome(
         raise
 
 
+async def update_chat_session_answered_upto_idx_on_conn(
+    conn: asyncpg.Connection, session_id: str, answered_upto_idx: int
+) -> None:
+    """Mark her lines up to ``answered_upto_idx`` answered (never moves back).
+
+    Only inside the reply's save, after ``lock_claimed_chat_session_on_conn``:
+    the claim fences the mark, and it moves only if the save commits.
+    """
+    query, values = update_chat_session_answered_upto_idx_query(
+        session_id, answered_upto_idx
+    )
+    await conn.execute(query, *values)
+
+
+async def update_chat_session_enrollment_id(
+    session_id: str, enrollment_id: Optional[str]
+) -> None:
+    """Name the run driving the chat now (None: no run)."""
+    query, values = update_chat_session_enrollment_id_query(session_id, enrollment_id)
+    try:
+        await run_parameterized_query(query, values)
+    except Exception as e:
+        logger.error(f"Error updating enrollment_id on chat session {session_id}: {e}")
+        raise
+
+
+# -- the reply's claim (migration 091) ----------------------------------------
+
+
+async def claim_chat_turn(session_id: str, hold_seconds: int) -> Optional[int]:
+    """Claim the chat for one Buddy reply, held for ``hold_seconds``.
+
+    Returns the new claim number, which the reply passes to every later
+    write, or None when the chat is ended or another reply holds it.
+    """
+    query, values = claim_chat_turn_query(session_id, hold_seconds)
+    try:
+        rows = await run_parameterized_query(query, values)
+        return rows[0]["turn_claim"] if rows else None
+    except Exception as e:
+        logger.error(f"Error claiming chat session {session_id}: {e}")
+        raise
+
+
+async def renew_chat_turn_claim(
+    session_id: str, turn_claim: int, hold_seconds: int
+) -> bool:
+    """Extend the hold of claim ``turn_claim`` by ``hold_seconds`` from now.
+
+    False when the claim was lost (a newer claim took the chat) or already
+    released: the reply must stop writing to the chat.
+    """
+    query, values = renew_chat_turn_claim_query(session_id, turn_claim, hold_seconds)
+    try:
+        return bool(await run_parameterized_query(query, values))
+    except Exception as e:
+        logger.error(
+            f"Error renewing claim {turn_claim} on chat session {session_id}: {e}"
+        )
+        raise
+
+
+async def release_chat_turn_claim(session_id: str, turn_claim: int) -> bool:
+    """Release claim ``turn_claim`` so the next claim can take the chat at
+    once. False when the claim was already lost to a newer one."""
+    query, values = release_chat_turn_claim_query(session_id, turn_claim)
+    try:
+        return bool(await run_parameterized_query(query, values))
+    except Exception as e:
+        logger.error(
+            f"Error releasing claim {turn_claim} on chat session {session_id}: {e}"
+        )
+        raise
+
+
+async def release_chat_turn_claim_on_conn(
+    conn: asyncpg.Connection, session_id: str, turn_claim: int
+) -> bool:
+    """``release_chat_turn_claim`` inside the caller's transaction: the
+    release lands only with the reply's save."""
+    query, values = release_chat_turn_claim_query(session_id, turn_claim)
+    return bool(await conn.fetch(query, *values))
+
+
+async def lock_claimed_chat_session_on_conn(
+    conn: asyncpg.Connection, session_id: str, turn_claim: int
+) -> Optional[ChatSession]:
+    """Lock the chat row in the caller's transaction while ``turn_claim``
+    is still its claim, and return the chat as it is now.
+
+    The reply's save runs this first and writes nothing when it returns
+    None (the claim moved on). Held until the transaction ends, so no newer
+    claim lands between the check and the commit.
+    """
+    query, values = lock_claimed_chat_session_query(session_id, turn_claim)
+    rows = await conn.fetch(query, *values)
+    return decode_chat_session(rows[0]) if rows else None
+
+
 async def list_idle_chat_sessions(
     cutoff: datetime,
     statuses: List[ChatSessionStatus],
@@ -231,8 +421,19 @@ async def insert_chat_message(
     content: Optional[str] = None,
     content_blocks: Optional[List[Dict[str, Any]]] = None,
     ui_blocks: Optional[List[Dict[str, Any]]] = None,
+    *,
+    sender_type: Optional[ChatSenderType] = None,
+    sender_user_id: Optional[str] = None,
+    provider_message_id: Optional[str] = None,
+    message_id: Optional[str] = None,
+    created_at: Optional[datetime] = None,
 ) -> Optional[ChatMessage]:
-    """Append one message; idx is auto-allocated atomically by the query.
+    """Append one message, numbered under the chat's row lock.
+
+    idx is MAX + 1, taken while this transaction holds the chat row, so
+    writers in different processes (her lines from the event worker,
+    Buddy's from a turn, a teammate's from the Inbox) never take the same
+    number. The lock is held only for the insert.
 
     ``content_blocks`` is the canonical Anthropic content array (text +
     tool_use on assistant rows, text + tool_result on user rows). When
@@ -245,7 +446,61 @@ async def insert_chat_message(
     during an assistant turn. Consumed only by the widget resume path
     to repaint Tiles/Carousels — the LLM never sees this column. Pass
     ``None`` (default) on user turns and on assistant turns without UI.
+
+    The keyword-only fields are for WhatsApp lines (migration 091).
+    ``provider_message_id`` is Meta's id for her message and ``message_id``
+    our crm_message send record; a repeat of either in the chat inserts
+    nothing and returns None. ``created_at`` defaults to when the insert
+    ran; her lines pass WhatsApp's own time. A line another workflow took
+    is marked after it is saved (``mark_chat_message_taken``).
     """
+    try:
+        async with db_connection() as conn:
+            async with conn.transaction():
+                return await insert_chat_message_on_conn(
+                    conn,
+                    session_id=session_id,
+                    role=role,
+                    content=content,
+                    content_blocks=content_blocks,
+                    ui_blocks=ui_blocks,
+                    sender_type=sender_type,
+                    sender_user_id=sender_user_id,
+                    provider_message_id=provider_message_id,
+                    message_id=message_id,
+                    created_at=created_at,
+                )
+    except Exception as e:
+        logger.error(
+            f"Error inserting chat message into session {session_id} "
+            f"(role={role.value}): {e}"
+        )
+        raise
+
+
+async def insert_chat_message_on_conn(
+    conn: asyncpg.Connection,
+    session_id: str,
+    role: ChatMessageRole,
+    content: Optional[str] = None,
+    content_blocks: Optional[List[Dict[str, Any]]] = None,
+    ui_blocks: Optional[List[Dict[str, Any]]] = None,
+    *,
+    sender_type: Optional[ChatSenderType] = None,
+    sender_user_id: Optional[str] = None,
+    provider_message_id: Optional[str] = None,
+    message_id: Optional[str] = None,
+    created_at: Optional[datetime] = None,
+) -> Optional[ChatMessage]:
+    """``insert_chat_message`` inside the caller's transaction, for a line
+    saved with its crm_message row.
+
+    MUST run in a transaction on ``conn``: the chat's row lock is what keeps
+    two writers off one number, and the lock lasts only as long as that
+    transaction. The lock and the insert are two statements so the insert's
+    snapshot, taken after the lock, sees the line the last holder saved.
+    """
+    lock_query, lock_values = lock_chat_session_query(session_id)
     query, values = insert_chat_message_query(
         session_id=session_id,
         role=role.value,
@@ -254,15 +509,36 @@ async def insert_chat_message(
             json.dumps(content_blocks) if content_blocks is not None else None
         ),
         ui_blocks_json=(json.dumps(ui_blocks) if ui_blocks else None),
+        sender_type=sender_type.value if sender_type else None,
+        sender_user_id=sender_user_id,
+        provider_message_id=provider_message_id,
+        message_id=message_id,
+        created_at=created_at,
+    )
+    await conn.execute(lock_query, *lock_values)
+    rows = await conn.fetch(query, *values)
+    return decode_chat_message(rows[0]) if rows else None
+
+
+async def mark_chat_message_taken(
+    session_id: str, provider_message_id: str, run_id: str
+) -> Optional[ChatMessage]:
+    """Mark her line (by Meta's id for it) as taken by another workflow's run.
+
+    Buddy's turns skip a taken line. The first run to take it keeps it:
+    returns None when another run already took the line, or no such line
+    exists. The same run marking again gets the line back.
+    """
+    query, values = mark_chat_message_taken_query(
+        session_id, provider_message_id, run_id
     )
     try:
-        result = await run_parameterized_query(query, values)
-        row = result[0] if result else None
-        return decode_chat_message(row) if row else None
+        rows = await run_parameterized_query(query, values)
+        return decode_chat_message(rows[0]) if rows else None
     except Exception as e:
         logger.error(
-            f"Error inserting chat message into session {session_id} "
-            f"(role={role.value}): {e}"
+            f"Error marking line {provider_message_id} taken in session "
+            f"{session_id}: {e}"
         )
         raise
 

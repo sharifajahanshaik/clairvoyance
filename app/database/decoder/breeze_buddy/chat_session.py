@@ -6,9 +6,11 @@ import asyncpg
 
 from app.schemas.breeze_buddy.chat import (
     AgentSessionState,
+    ChatChannel,
     ChatEndedReason,
     ChatMessage,
     ChatMessageRole,
+    ChatSenderType,
     ChatSession,
     ChatSessionStatus,
     ChatSessionSummary,
@@ -19,6 +21,11 @@ from app.utils.common import parse_json
 
 # Cap the list-rail preview so a long message can't bloat the list payload.
 _PREVIEW_MAX_CHARS = 160
+
+
+def _optional_str(value: Any) -> Optional[str]:
+    """A uuid column as text, keeping NULL as None."""
+    return str(value) if value is not None else None
 
 
 def decode_chat_session(row: asyncpg.Record) -> Optional[ChatSession]:
@@ -34,7 +41,7 @@ def decode_chat_session(row: asyncpg.Record) -> Optional[ChatSession]:
     voice_lead_id_raw = row.get("voice_lead_id")
     return ChatSession(
         id=str(row["id"]),
-        template_id=str(row["template_id"]),
+        template_id=_optional_str(row["template_id"]),
         reseller_id=row["reseller_id"],
         merchant_id=row.get("merchant_id"),
         status=ChatSessionStatus(row["status"]),
@@ -47,6 +54,16 @@ def decode_chat_session(row: asyncpg.Record) -> Optional[ChatSession]:
         last_activity_at=row["last_activity_at"],
         ended_at=row.get("ended_at"),
         ended_reason=(ChatEndedReason(ended_reason_raw) if ended_reason_raw else None),
+        channel=row.get("channel") or ChatChannel.WEB.value,
+        binding_id=_optional_str(row.get("binding_id")),
+        customer_id=_optional_str(row.get("customer_id")),
+        customer_address=row.get("customer_address"),
+        enrollment_id=_optional_str(row.get("enrollment_id")),
+        assignee_user_id=row.get("assignee_user_id"),
+        waiting_since=row.get("waiting_since"),
+        answered_upto_idx=row.get("answered_upto_idx"),
+        turn_claim=row.get("turn_claim") or 0,
+        turn_claimed_until=row.get("turn_claimed_until"),
     )
 
 
@@ -69,6 +86,13 @@ def decode_chat_message(row: asyncpg.Record) -> Optional[ChatMessage]:
         content_blocks=blocks_raw,
         ui_blocks=ui_raw,
         created_at=row["created_at"],
+        sender_type=(
+            ChatSenderType(row["sender_type"]) if row.get("sender_type") else None
+        ),
+        sender_user_id=row.get("sender_user_id"),
+        provider_message_id=row.get("provider_message_id"),
+        message_id=_optional_str(row.get("message_id")),
+        taken_by_run=_optional_str(row.get("taken_by_run")),
     )
 
 
@@ -98,7 +122,7 @@ def decode_chat_session_summary(row: asyncpg.Record) -> Optional[ChatSessionSumm
         preview = preview[:_PREVIEW_MAX_CHARS].rstrip() + "…"
     return ChatSessionSummary(
         id=str(row["id"]),
-        template_id=str(row["template_id"]),
+        template_id=_optional_str(row["template_id"]),
         reseller_id=row["reseller_id"],
         merchant_id=row.get("merchant_id"),
         status=ChatSessionStatus(row["status"]),
