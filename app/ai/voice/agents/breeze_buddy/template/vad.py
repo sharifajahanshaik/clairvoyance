@@ -32,9 +32,10 @@ from app.core.config.dynamic import (
 )
 from app.core.logger import logger
 
-# Constants
+# The carrier's rate on the phone line. Not the pipeline's: pipecat's
+# serializers resample it to the pipeline input rate (16 kHz), so nothing that
+# reads input audio (VAD, filters, STT) may be built with this rate.
 TELEPHONY_SAMPLE_RATE = 8000
-DAILY_SAMPLE_RATE = 16000
 
 
 async def create_daily_vad_params() -> VADParams:
@@ -135,12 +136,14 @@ async def create_vad_analyzer(
 
     if is_daily_mode:
         params = await build_daily_vad_params(template)
-        sample_rate = DAILY_SAMPLE_RATE
     else:
         params = await build_telephony_vad_params(template)
-        sample_rate = TELEPHONY_SAMPLE_RATE
 
-    return SileroVADAnalyzer(sample_rate=sample_rate, params=params), params
+    # No sample_rate: pipecat takes the pipeline's input rate from the
+    # StartFrame (`_init_sample_rate or frame.audio_in_sample_rate`). Pinning
+    # 8 kHz on telephony, whose audio arrives resampled to 16 kHz, made Silero
+    # hear every call at half speed and miss most short replies ("haan", "ji").
+    return SileroVADAnalyzer(params=params), params
 
 
 # --- Runtime VAD mutation (called during a live call) ---

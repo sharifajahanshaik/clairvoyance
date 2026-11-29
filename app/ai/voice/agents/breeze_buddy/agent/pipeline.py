@@ -67,7 +67,6 @@ from app.ai.voice.agents.breeze_buddy.template.types import (
     SmartTurnConfig,
     TurnDetectionMode,
 )
-from app.ai.voice.agents.breeze_buddy.template.vad import TELEPHONY_SAMPLE_RATE
 from app.ai.voice.agents.breeze_buddy.tts import get_tts_service, resolve_voice_config
 from app.ai.voice.llm.realtime import get_realtime_llm_service
 from app.core.config.static import (
@@ -462,12 +461,10 @@ async def build_pipeline(
 
     # SmartTurn mode: auto-create Silero VAD (stop_secs=0.2) as trigger if no
     # external VAD was provided.  SmartTurn needs is_speech signal from VAD.
-    # When no external VAD exists this is the telephony path (8 kHz sample rate).
+    # No sample_rate: the VAD runs at the pipeline's input rate (telephony
+    # audio arrives resampled to it), see create_vad_analyzer.
     if turn_detection_mode == TurnDetectionMode.SMART_TURN and vad_analyzer is None:
-        vad_analyzer = SileroVADAnalyzer(
-            sample_rate=TELEPHONY_SAMPLE_RATE,
-            params=VADParams(stop_secs=0.2),
-        )
+        vad_analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=0.2))
         logger.info(
             "SmartTurn mode: auto-created Silero VAD (stop_secs=0.2) as trigger"
         )
