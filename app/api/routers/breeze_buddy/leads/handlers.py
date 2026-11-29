@@ -56,6 +56,7 @@ from app.ai.voice.agents.breeze_buddy.utils.tts_utils.tts_provider_selector impo
 )
 from app.core.concurrency import spawn_background_task
 from app.core.logger import logger
+from app.core.logger.context import update_log_context
 from app.core.network import redact_url
 from app.database.accessor import (
     append_metadata_field,
@@ -206,6 +207,7 @@ async def push_lead_handler(req: PushLeadRequest, current_user: UserInfo) -> Dic
     Raises:
         HTTPException: 404 if template/config not found, 400 on validation error
     """
+    update_log_context(merchant_id=req.merchant_id)
 
     logger.info(
         f"User {current_user.username} (role: {current_user.role}) pushing lead "

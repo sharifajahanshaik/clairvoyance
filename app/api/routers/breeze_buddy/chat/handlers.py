@@ -55,6 +55,7 @@ from app.ai.voice.agents.breeze_buddy.template.types import TemplateModel
 from app.ai.voice.agents.breeze_buddy.template.ui_catalog import CATALOG_VERSION_V2
 from app.api.routers.breeze_buddy.analytics.rbac import apply_hierarchical_filters
 from app.core.logger import logger
+from app.core.logger.context import update_log_context
 from app.database.accessor.breeze_buddy.chat_session import (
     count_chat_sessions,
     create_chat_session,
@@ -307,6 +308,7 @@ async def load_chat_session_or_404(session_id: str) -> ChatSession:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Chat session '{session_id}' not found",
         )
+    update_log_context(merchant_id=session.merchant_id)
     return session
 
 

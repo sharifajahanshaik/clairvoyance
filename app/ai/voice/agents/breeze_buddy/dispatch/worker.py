@@ -90,6 +90,11 @@ from app.core.config.static import (
     BB_WORKER_HEARTBEAT_TTL_S,
 )
 from app.core.logger import logger
+from app.core.logger.context import (
+    get_log_context,
+    set_log_context,
+    update_log_context,
+)
 from app.core.transport.http_client import create_aiohttp_session
 from app.database.accessor import (
     acquire_lock_on_lead_by_id,
@@ -317,10 +322,14 @@ class Worker:
 
         # Track in-flight for crash recovery.
         await self._rpush_processing(lead_id)
+        # This task dispatches lead after lead: put back the worker's own log
+        # context afterwards, so this lead's merchant never tags the next.
+        worker_log_context = get_log_context()
         try:
             await self._dispatch(lead_id, session)
         finally:
             await self._lrem_processing(lead_id)
+            set_log_context(**worker_log_context)
 
     async def _pop_ready(self) -> Optional[str]:
         try:
@@ -410,6 +419,7 @@ class Worker:
                 "(another worker or status changed). Dropping."
             )
             return
+        update_log_context(merchant_id=locked.merchant_id, lead_id=str(locked.id))
 
         lock_released = False
         try:

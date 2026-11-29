@@ -70,6 +70,7 @@ from app.core.config.static import (
     UPLOAD_BREEZE_BUDDY_CALL_RECORDINGS_TO_CLOUD,
 )
 from app.core.logger import logger
+from app.core.logger.context import update_log_context
 from app.core.transport.http_client import create_aiohttp_session
 from app.database.accessor import (
     acquire_lock_on_lead_by_id,
@@ -870,6 +871,7 @@ async def handle_call_completion(
         # crashing between provider.make_call and the DB UPDATE.
         await raise_orphan_webhook(call_id=call_id, source="call_completion")
         return
+    update_log_context(merchant_id=lead.merchant_id, lead_id=str(lead.id))
 
     # Clean up greeting audio from Redis if it exists — do this regardless of status
     # since the delete is idempotent and prevents Redis key leaks from completed calls.
@@ -961,6 +963,7 @@ async def handle_unanswered_calls(call_id: str):
         # §7.1 detection — see handle_call_completion for context.
         await raise_orphan_webhook(call_id=call_id, source="unanswered")
         return
+    update_log_context(merchant_id=lead.merchant_id, lead_id=str(lead.id))
 
     # Clean up greeting audio from Redis if it exists — do this regardless of status
     # since the delete is idempotent and prevents Redis key leaks from orphaned calls.
@@ -1041,6 +1044,7 @@ async def reconcile_completed_call(call_id: str) -> None:
     if not lead:
         logger.info(f"No lead for completed call {call_id}; nothing to reconcile.")
         return
+    update_log_context(merchant_id=lead.merchant_id, lead_id=str(lead.id))
 
     if lead.status != LeadCallStatus.PROCESSING:
         logger.debug(f"Completed call {call_id} already closed ({lead.status}).")
@@ -1133,6 +1137,7 @@ async def update_call_recording(
     if not lead:
         logger.error(f"Could not find lead for call_id: {call_id}")
         return
+    update_log_context(merchant_id=lead.merchant_id, lead_id=str(lead.id))
 
     try:
         # If cloud upload is disabled, just store the provider URL in DB

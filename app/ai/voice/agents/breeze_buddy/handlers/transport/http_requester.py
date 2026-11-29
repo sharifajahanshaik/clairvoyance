@@ -52,6 +52,15 @@ from app.core.network import (
     redact_url,
 )
 
+# Request headers that never carry a secret, so their values stay in logs.
+_PLAIN_HEADERS = {
+    "accept",
+    "accept-encoding",
+    "content-length",
+    "content-type",
+    "user-agent",
+}
+
 
 class HttpRequestExecutor:
     """Executes HTTP requests with authentication, retry, and error handling"""
@@ -136,7 +145,7 @@ class HttpRequestExecutor:
             for attempt in range(1, config.max_retries + 1):
                 try:
                     logger.info(
-                        f"HTTP {config.method.value} request to {url} (attempt {attempt}/{config.max_retries})"
+                        f"HTTP {config.method.value} request to {redact_url(url)} (attempt {attempt}/{config.max_retries})"
                     )
 
                     # Resolves DNS now, refuses internal addresses, connects to the
@@ -234,9 +243,12 @@ class HttpRequestExecutor:
                         # Decode response text
                         response_text = response_bytes.decode("utf-8", errors="replace")
 
+                        preview = self._mask_echoed(
+                            response_text[:2000], headers, resolved_query_params
+                        )
                         logger.info(
                             f"HTTP {config.method.value} response: status={status}, "
-                            f"body_preview={response_text[:200]}"
+                            f"body_preview={preview[:200]}"
                         )
 
                         # Success
@@ -248,13 +260,14 @@ class HttpRequestExecutor:
 
                         # Non-success status code
                         logger.warning(
-                            f"HTTP {config.method.value} returned non-success status {status}: {response_text[:500]}"
+                            f"HTTP {config.method.value} returned non-success status {status} "
+                            f"from {redact_url(url)}: {preview[:500]}"
                         )
 
                         # Don't retry on 4xx client errors (except 429 rate limit)
                         if 400 <= status < 500 and status != 429:
                             logger.error(
-                                f"HTTP {config.method.value} client error {status}, not retrying"
+                                f"HTTP {config.method.value} client error {status} from {redact_url(url)}, not retrying"
                             )
                             if fire_and_forget:
                                 return None
@@ -262,7 +275,8 @@ class HttpRequestExecutor:
 
                 except asyncio.TimeoutError:
                     logger.warning(
-                        f"HTTP {config.method.value} timeout after {config.timeout}s (attempt {attempt})"
+                        f"HTTP {config.method.value} timeout after {config.timeout}s to {redact_url(url)} "
+                        f"(attempt {attempt})"
                     )
                 except HostUnresolvable as e:
                     # A DNS hiccup, not a refusal: worth another attempt.
@@ -291,7 +305,7 @@ class HttpRequestExecutor:
                     return (0, "Request blocked by egress policy")
                 except aiohttp.ClientError as e:
                     logger.warning(
-                        f"HTTP {config.method.value} client error: {e} (attempt {attempt})"
+                        f"HTTP {config.method.value} client error to {redact_url(url)}: {e} (attempt {attempt})"
                     )
                 except Exception as e:
                     logger.error(
@@ -307,7 +321,7 @@ class HttpRequestExecutor:
 
             # All retries exhausted
             logger.error(
-                f"HTTP {config.method.value} to {url} failed after {config.max_retries} attempts"
+                f"HTTP {config.method.value} to {redact_url(url)} failed after {config.max_retries} attempts"
             )
             if fire_and_forget:
                 return None
@@ -491,6 +505,23 @@ class HttpRequestExecutor:
         query_string = urlencode(clean_params, doseq=True)
         separator = "&" if "?" in url else "?"
         return f"{url}{separator}{query_string}"
+
+    @staticmethod
+    def _mask_echoed(text: str, headers: dict, query_params: dict) -> str:
+        """``text`` with each header / query value we sent replaced by ``***``.
+
+        Partners echo them in error bodies ("Invalid token: <token>", "No person
+        matches <phone>") and the body preview is logged; the error code stays.
+        """
+        for name, value in [*headers.items(), *query_params.items()]:
+            value = str(value)
+            if str(name).lower() in _PLAIN_HEADERS:
+                continue
+            # "Bearer <token>": partners echo the token alone.
+            for secret in {value, value.split(" ")[-1]}:
+                if len(secret) >= 6:
+                    text = text.replace(secret, "***")
+        return text
 
     @staticmethod
     def _validate_resolved_url(url: str) -> None:

@@ -417,6 +417,7 @@ class Agent:
         )
         if not self.lead:
             raise ValueError(f"Lead not found for lead_id: {lead_id}")
+        update_log_context(merchant_id=self.lead.merchant_id)
 
         # Update context with call_sid (lead_id already set above)
         self.call_sid = (
@@ -665,8 +666,8 @@ class Agent:
                                 f"{template_id_from_query} for lead {self.lead.id}"
                             )
 
-        # Update context with lead_id (call_sid already set above)
-        update_log_context(lead_id=str(self.lead.id))
+        # Update context with lead_id and merchant (call_sid already set above)
+        update_log_context(merchant_id=self.lead.merchant_id, lead_id=str(self.lead.id))
 
         try:
             (

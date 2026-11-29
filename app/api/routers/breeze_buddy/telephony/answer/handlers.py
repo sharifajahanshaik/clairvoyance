@@ -75,7 +75,7 @@ from app.core.config.dynamic import (
 )
 from app.core.config.static import APP_BASE_URL
 from app.core.logger import logger
-from app.core.logger.context import set_log_context
+from app.core.logger.context import set_log_context, update_log_context
 from app.core.logger.timing import timed_phase
 from app.database.accessor import (
     get_call_execution_config_by_template_id,
@@ -155,6 +155,7 @@ async def resolve_call_templates(
     with timed_phase("lookup_lead"):
         lead = await get_lead_by_call_id(call_sid)
     if lead:
+        update_log_context(merchant_id=lead.merchant_id, lead_id=str(lead.id))
         # Outbound call - look up template using template_id from lead (preferred) or fall back to name
         logger.info(f"[Answer] Outbound call detected, lead: {lead.id}")
 
@@ -197,6 +198,8 @@ async def resolve_call_templates(
             f"[Answer] No templates found for telephony_number_id: {telephony_number.id}"
         )
         return {"error": "No templates available", "error_status": 404}
+    # Inbound merchant = first template's, as the gate and pod allocation use.
+    update_log_context(merchant_id=templates[0].merchant_id)
 
     # Build template list for IVR (only id and name needed)
     template_list = [
