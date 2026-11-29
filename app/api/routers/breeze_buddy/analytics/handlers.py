@@ -225,6 +225,8 @@ async def get_call_based_analytics(
                     if row["average_duration"]
                     else None
                 ),
+                "unique_callers": row["unique_callers"] or 0,
+                "answered_callers": row["answered_callers"] or 0,
                 "outcome_breakdown": parse_outcome_breakdown(
                     row.get("outcome_breakdown")
                 ),

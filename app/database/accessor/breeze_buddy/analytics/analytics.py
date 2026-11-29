@@ -77,6 +77,8 @@ async def get_summary_analytics_from_db(
                 "average_duration": None,
                 "total_templates": 0,
                 "total_shops": 0,
+                "unique_callers": 0,
+                "answered_callers": 0,
                 "outcome_breakdown": {},
             }
 
@@ -144,6 +146,8 @@ async def get_summary_analytics_from_db(
                 ),
                 "total_templates": row["total_templates"] or 0,
                 "total_shops": row["total_shops"] or 0,
+                "unique_callers": row["unique_callers"] or 0,
+                "answered_callers": row["answered_callers"] or 0,
                 "outcome_breakdown": row["outcome_breakdown"] or {},
             }
 

@@ -15,6 +15,21 @@ from app.core.logger import logger
 LEAD_CALL_TRACKER_TABLE = "lead_call_tracker"
 TELEPHONY_NUMBER_TABLE = "telephony_numbers"
 
+INBOUND_CALLER_NUMBER_SQL = """
+    CASE WHEN lct.call_direction = 'INBOUND'
+        THEN NULLIF(lct.payload->>'customer_mobile_number', '')
+    END as caller_number
+"""
+CALLER_CALL_COUNTS_SQL = """
+    COUNT(*) FILTER (
+        WHERE status = 'FINISHED'
+        AND COALESCE(outcome, '') NOT IN (
+            'BLOCKED_REJECT', 'BLOCKED_REDIRECT', 'CAPACITY_REJECTED'
+        )
+    ) as finished_calls,
+    COUNT(*) FILTER (WHERE outcome = 'NO_ANSWER') as no_answer_calls
+"""
+
 # Pattern for valid JSONB key names (alphanumeric, underscore, hyphen only)
 # This prevents SQL injection via malicious key names in payload filters
 VALID_JSONB_KEY_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -321,7 +336,8 @@ def get_analytics_summary_query(
                     lct.call_end_time,
                     lct.call_direction,
                     lct.template,
-                    lct.merchant_id
+                    lct.merchant_id,
+                    {INBOUND_CALLER_NUMBER_SQL}
                 FROM "{LEAD_CALL_TRACKER_TABLE}" lct
                 {join_clause}
                 {where_clause}
@@ -356,12 +372,29 @@ def get_analytics_summary_query(
                     FROM filtered_data
                     GROUP BY outcome
                 ) grouped_outcomes
+            ),
+            inbound_callers AS (
+                SELECT
+                    caller_number,
+                    {CALLER_CALL_COUNTS_SQL}
+                FROM filtered_data
+                WHERE caller_number IS NOT NULL
+                GROUP BY caller_number
+            ),
+            caller_stats AS (
+                SELECT
+                    COUNT(*) as unique_callers,
+                    COUNT(*) FILTER (WHERE finished_calls > no_answer_calls) as answered_callers
+                FROM inbound_callers
             )
             SELECT
                 base_stats.*,
+                caller_stats.unique_callers,
+                caller_stats.answered_callers,
                 COALESCE(outcome_stats.outcome_breakdown, '{{}}'::jsonb) as outcome_breakdown
             FROM base_stats
-            CROSS JOIN outcome_stats;
+            CROSS JOIN outcome_stats
+            CROSS JOIN caller_stats;
         """
 
     return text, values
@@ -545,7 +578,8 @@ def get_analytics_trends_query(
                 lct.call_initiated_time,
                 lct.call_end_time,
                 lct.status,
-                lct.outcome
+                lct.outcome,
+                {INBOUND_CALLER_NUMBER_SQL}
             FROM "{LEAD_CALL_TRACKER_TABLE}" lct
             {join_clause}
             {where_clause}
@@ -580,15 +614,34 @@ def get_analytics_trends_query(
                 GROUP BY 1, 2
             ) grouped_outcomes
             GROUP BY time_bucket
+        ),
+        caller_trends AS (
+            SELECT
+                time_bucket,
+                COUNT(*) as unique_callers,
+                COUNT(*) FILTER (WHERE finished_calls > no_answer_calls) as answered_callers
+            FROM (
+                SELECT
+                    DATE_TRUNC('{date_trunc}', call_initiated_time) as time_bucket,
+                    caller_number,
+                    {CALLER_CALL_COUNTS_SQL}
+                FROM filtered_data
+                WHERE caller_number IS NOT NULL
+                GROUP BY 1, 2
+            ) callers
+            GROUP BY time_bucket
         )
         SELECT
             base_trends.time_bucket,
             base_trends.total_calls,
             base_trends.completed_calls,
             base_trends.average_duration,
+            COALESCE(caller_trends.unique_callers, 0) as unique_callers,
+            COALESCE(caller_trends.answered_callers, 0) as answered_callers,
             COALESCE(outcome_trends.outcome_breakdown, '{{}}'::jsonb) as outcome_breakdown
         FROM base_trends
         LEFT JOIN outcome_trends ON base_trends.time_bucket = outcome_trends.time_bucket
+        LEFT JOIN caller_trends ON base_trends.time_bucket = caller_trends.time_bucket
         ORDER BY time_bucket ASC;
     """
 
