@@ -2,6 +2,7 @@
 Pydantic models for the dynamic workflow engine.
 """
 
+import uuid
 from enum import Enum
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
@@ -3547,8 +3548,9 @@ class FlowMode(str, Enum):
                      evaluators, greeting, idle handling) is unchanged.
     IVR:             Pure DTMF state machine — no STT, no LLM, no Pipecat
                      pipeline. Each node plays a TTS prompt and maps pressed
-                     digits to actions (transition to another node, or end the
-                     call). Driven entirely by keypad input over the telephony
+                     digits to actions (transition to another node, end the
+                     call, or connect it to another template's voice agent).
+                     Driven entirely by keypad input over the telephony
                      websocket. See ``IvrModeFlow``.
     """
 
@@ -3618,15 +3620,21 @@ class DirectModeFlow(BaseModel):
 
 
 class IvrAction(str, Enum):
-    """What a pressed digit does in IVR mode. Deliberately just two actions.
+    """What a pressed digit does in IVR mode.
 
     TRANSITION:  Go to another IVR node (a sub-menu).
     END:         Hang up. If the option has a ``message`` it is spoken first,
                  otherwise the call ends silently.
+    CONNECT:     Hand the call to another template's voice agent, on the same
+                 call and the same lead. On an inbound call the target's full
+                 inbound checks run first (enabled, hours, blacklist, rate
+                 limit); a blocked target ends the call with its block message.
+                 If the option has a ``message`` it is spoken before the hand-off.
     """
 
     TRANSITION = "transition"
     END = "end"
+    CONNECT = "connect"
 
 
 class IvrOption(BaseModel):
@@ -3652,10 +3660,17 @@ class IvrOption(BaseModel):
     target_node: Optional[str] = Field(
         None, description="Target node name. Required when action == 'transition'."
     )
+    target_template_id: Optional[str] = Field(
+        None,
+        description="Template UUID the call is handed to. Required when "
+        "action == 'connect'. Must be an active voice template (not another IVR "
+        "template) of the same merchant.",
+    )
     message: Optional[str] = Field(
         None,
-        description="action == 'end' only: spoken before hangup. Omit for a "
-        "silent hangup. Supports {placeholder} variables.",
+        description="action == 'end': spoken before hangup (omit for a silent "
+        "hangup). action == 'connect': spoken before the hand-off, once the "
+        "target is allowed. Supports {placeholder} variables.",
     )
     outcome: Optional[str] = Field(
         None,
@@ -3687,6 +3702,19 @@ class IvrOption(BaseModel):
                 f"IVR option digit '{self.digit}': target_node is required "
                 "when action == 'transition'"
             )
+        if self.action == IvrAction.CONNECT:
+            if not self.target_template_id:
+                raise ValueError(
+                    f"IVR option digit '{self.digit}': target_template_id is "
+                    "required when action == 'connect'"
+                )
+            try:
+                uuid.UUID(self.target_template_id)
+            except ValueError:
+                raise ValueError(
+                    f"IVR option digit '{self.digit}': target_template_id "
+                    f"{self.target_template_id!r} is not a UUID"
+                )
         return self
 
 

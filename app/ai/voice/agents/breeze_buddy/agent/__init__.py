@@ -1365,9 +1365,12 @@ class Agent:
                         )
 
             # ── IVR mode: pure DTMF state machine (no STT/LLM/pipeline) ─────────
-            # Telephony-only. Runs the menu tree directly over the websocket and
-            # returns before any pipeline is built — self.task/self.context stay
-            # None, which the reused end_conversation finaliser already handles.
+            # Telephony-only. Runs the menu tree directly over the websocket
+            # before any pipeline is built — self.task/self.context stay None,
+            # which the reused end_conversation finaliser already handles. A
+            # connect option hands back a transfer instead of ending the call:
+            # it is applied like a connect_to_agent one, and the target's
+            # pipeline runs as generation 2 over the same socket and lead.
             if (
                 not self.is_daily_mode
                 and self.template
@@ -1377,8 +1380,10 @@ class Agent:
                     f"[IVR] flow.mode=ivr -> running DTMF walker for "
                     f"call {self.call_sid}"
                 )
-                await IvrWalker(self).run()
-                return
+                handoff = await IvrWalker(self).run()
+                if handoff is None:
+                    return
+                await apply_transfer(self, handoff)
 
             # One connection, N pipeline generations. Each generation is the
             # same cold-start build path; a connect_to_agent transfer ends the

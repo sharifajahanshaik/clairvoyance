@@ -5,8 +5,11 @@ When a template's ``flow.mode == "ivr"`` the agent skips the streaming voice
 pipeline entirely and runs this walker instead. Each node plays a TTS prompt
 (synthesised once via the same batch TTS + Redis cache used by the answer-time
 IVR in ``ivr/selection.py``) and waits for a keypad digit on the telephony
-websocket. A pressed digit either transitions to another node (a sub-menu) or
-ends the call.
+websocket. A pressed digit transitions to another node (a sub-menu), ends the
+call, or connects it to another template's voice agent: ``run()`` then returns
+a ``PendingAgentTransfer`` WITHOUT finalising or closing the socket, and the
+agent's generation loop rebuilds the pipeline from the target (the same path a
+``connect_to_agent`` transfer takes).
 
 Reuse notes:
 - Audio synth/send: ``prepare_ivr_menu_audio`` + ``_send_audio`` from ``ivr/selection.py``.
@@ -33,25 +36,35 @@ from app.ai.voice.agents.breeze_buddy.ivr.selection import (
     _send_audio,
     prepare_ivr_menu_audio,
 )
+from app.ai.voice.agents.breeze_buddy.services.inbound_policy import (
+    check_inbound_policy,
+)
 from app.ai.voice.agents.breeze_buddy.template.context import TemplateContext
 from app.ai.voice.agents.breeze_buddy.template.hooks import HookRegistry
+from app.ai.voice.agents.breeze_buddy.template.loader import FlowConfigLoader
 from app.ai.voice.agents.breeze_buddy.template.types import (
+    FlowMode,
     HookConfig,
     IvrAction,
     IvrModeFlow,
     IvrNode,
     IvrOption,
+    TemplateModel,
 )
+from app.ai.voice.agents.breeze_buddy.template.utils import validate_template_compat
 from app.ai.voice.agents.breeze_buddy.tts import resolve_voice_config
+from app.ai.voice.agents.breeze_buddy.utils.agent_transfer import PendingAgentTransfer
 from app.ai.voice.agents.breeze_buddy.utils.common import track_error
 from app.ai.voice.agents.breeze_buddy.utils.transport.websockets import (
     close_websocket_safely,
     send_message,
 )
 from app.core.logger import logger
+from app.database.accessor import get_call_execution_config_by_template_id
 from app.database.accessor.breeze_buddy.lead_call_tracker import (
     update_lead_call_completion_details,
 )
+from app.schemas import CallDirection
 
 if TYPE_CHECKING:
     from app.ai.voice.agents.breeze_buddy.agent import Agent
@@ -81,10 +94,18 @@ PLAYBACK_GRACE_SECS = 0.5
 # under this.
 BG_DRAIN_TIMEOUT = 5.0
 
+# Spoken when a connect option's target cannot take the call for a reason that
+# is ours (missing, inactive, wrong merchant, not a voice agent), not a block.
+CONNECT_FAILED_MESSAGE = "Sorry, we are unable to connect your call right now. Goodbye."
+# Outcome when a connect target's inbound checks refuse the call. Same word the
+# answer-time menu writes (ivr/selection.py) so reports read one vocabulary.
+BLOCKED_OUTCOME = "BLOCKED_REJECT"
+
 # Signals returned by _run_node to the main loop.
 _END = "end"  # terminal: finalise + hang up
 _HANGUP = "hangup"  # customer dropped the call mid-menu
 _TIMEOUT = "timeout"  # retries exhausted
+_CONNECT = "connect"  # hand the call to another template (self.handoff is set)
 
 
 class IvrWalker:
@@ -119,11 +140,19 @@ class IvrWalker:
         # _finalize_and_close drains these before the final end_conversation write
         # so a stale intermediate flush can't clobber the full-metaData finaliser.
         self._bg_tasks: set[asyncio.Task] = set()
+        # Set by a connect option whose target was loaded and allowed. When set,
+        # run() hands it back instead of finalising: the call carries on.
+        self.handoff: Optional[PendingAgentTransfer] = None
 
     # ── public entrypoint ──────────────────────────────────────────────────
 
-    async def run(self) -> None:
-        """Run the IVR menu tree, then finalise and close the websocket."""
+    async def run(self) -> Optional[PendingAgentTransfer]:
+        """Run the IVR menu tree.
+
+        Returns the hand-off when a connect option fired: the socket stays open
+        and the lead stays PROCESSING, and the caller (Agent.run) applies it and
+        runs the target's pipeline. Otherwise finalises, closes the websocket and
+        returns None."""
         if (
             self.agent.ws is None
             or self.agent.stream_sid is None
@@ -136,7 +165,7 @@ class IvrWalker:
             if self.lead is not None:
                 self.lead.outcome = IVR_ERROR_OUTCOME
             await self._finalize_and_close(call_ended_by="system")
-            return
+            return None
         template = self.agent.template
 
         # One account resolver per call — the agent's, from the lead's
@@ -169,7 +198,7 @@ class IvrWalker:
             logger.error(f"[IVR] voice refused before the menu: {e}")
             self.lead.outcome = IVR_ERROR_OUTCOME
             await self._finalize_and_close(call_ended_by="system")
-            return
+            return None
 
         # Parse + validate the menu tree.
         try:
@@ -181,7 +210,7 @@ class IvrWalker:
             if self.lead is not None:
                 self.lead.outcome = IVR_ERROR_OUTCOME
             await self._finalize_and_close(call_ended_by="system")
-            return
+            return None
 
         logger.info(
             f"[IVR] Starting IVR walker for call {self.agent.call_sid} "
@@ -195,14 +224,24 @@ class IvrWalker:
             self._add_turn("assistant", self.greeting_text)
 
         call_ended_by = "agent"
+        handed_off = False
         try:
             call_ended_by = await self._walk(flow)
+            if self.handoff is not None:
+                await self._prepare_handoff()
+                handed_off = True
+                return self.handoff
         except Exception as e:
             logger.error(f"[IVR] Walker error: {e}", exc_info=True)
             track_error(self.errors, f"IVR walker error: {e}")
             call_ended_by = "system"
         finally:
-            await self._finalize_and_close(call_ended_by=call_ended_by)
+            # A hand-off leaves the call to the target's pipeline: no finalise,
+            # no close. Anything else (including a failure while preparing the
+            # hand-off) ends the call here, as before.
+            if not handed_off:
+                await self._finalize_and_close(call_ended_by=call_ended_by)
+        return None
 
     # ── tree walk ──────────────────────────────────────────────────────────
 
@@ -247,8 +286,9 @@ class IvrWalker:
                 transitions += 1
                 continue
 
-            # Terminal (end / hangup / timeout): leave the node "open" so
-            # end_conversation's node_traversal finaliser closes it.
+            # Terminal (end / hangup / timeout / connect): leave the node "open"
+            # so end_conversation's node_traversal finaliser (or, on a connect,
+            # apply_transfer's record_node_exit) closes it.
             return "customer" if kind == _HANGUP else "agent"
 
     async def _run_node(
@@ -393,10 +433,163 @@ class IvrWalker:
                 return (_END, None)
             return ("transition", option.target_node)
 
+        if option.action == IvrAction.CONNECT:
+            return await self._connect(option)
+
         # END: optionally speak a closing message, then hang up.
         if option.message:
             await self._play(option.message, wait=True)
         return (_END, None)
+
+    # ── connect: hand the call to another template ─────────────────────────
+
+    async def _connect(self, option: IvrOption) -> Tuple[str, Optional[str]]:
+        """Load the option's target, check it may take this call, and stage the
+        hand-off. Returns ``(_CONNECT, None)`` with ``self.handoff`` set, or
+        ``(_END, None)`` after speaking why the call cannot be connected."""
+        lead = self.lead
+        target_id = option.target_template_id
+        if lead is None or not target_id:  # the option validator forbids no target
+            return await self._connect_failed("connect option has no target")
+
+        try:
+            target, target_vars = await FlowConfigLoader().load_template(
+                reseller_id=lead.reseller_id,
+                template_id=target_id,
+                call_payload=lead.payload,
+            )
+            validate_template_compat(target)
+        except Exception as e:
+            return await self._connect_failed(f"target {target_id} unavailable: {e}")
+
+        refusal = self._target_refusal(target)
+        if refusal:
+            return await self._connect_failed(f"target {target_id}: {refusal}")
+
+        # The target's own inbound rules decide whether it takes an inbound
+        # caller; the answer-time checks ran against THIS (IVR) template. An
+        # outbound call was cleared by the dialler and has no inbound rules.
+        if lead.call_direction == CallDirection.INBOUND:
+            try:
+                blocked = await self._target_blocked(target)
+            except Exception as e:
+                # Permission-adjacent (blacklist, limits): an error is a NO.
+                return await self._connect_failed(
+                    f"target {target_id} checks failed: {e}"
+                )
+            if blocked:
+                return (_END, None)
+
+        if lead.metaData is None:
+            lead.metaData = {}
+        lead.metaData["ivr_choice"] = {
+            "digit": option.digit,
+            "label": option.label,
+            "target_template_id": str(target.id),
+            "target_template": target.name,
+        }
+        if option.message:
+            await self._play(option.message, wait=True)
+
+        pressed = f"pressed {option.digit}" + (
+            f" ({option.label})" if option.label else ""
+        )
+        self.handoff = PendingAgentTransfer(
+            template=target,
+            template_vars=target_vars,
+            handoff_messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "This call was just connected to you from a phone menu: "
+                        f"the caller {pressed}."
+                    ),
+                }
+            ],
+        )
+        logger.info(
+            f"[IVR] digit {option.digit} connects call {self.agent.call_sid} "
+            f"to template {target.name} ({target.id})"
+        )
+        return (_CONNECT, None)
+
+    def _target_refusal(self, target: TemplateModel) -> Optional[str]:
+        """Why the target can never take this call, or None. Our configuration
+        errors, not the caller's: a block is _target_blocked's business."""
+        lead = self.lead
+        if lead is None:
+            return "no lead"
+        if not target.is_active:
+            return "inactive"
+        if target.reseller_id != lead.reseller_id:
+            return "another reseller's template"
+        if target.merchant_id and target.merchant_id != lead.merchant_id:
+            return "another merchant's template"
+        if (target.flow or {}).get("mode") == FlowMode.IVR.value:
+            return "an IVR template (connect to a voice agent)"
+        if "voice" not in (target.supported_channels or ["voice"]):
+            return "does not support voice"
+        return None
+
+    async def _target_blocked(self, target: TemplateModel) -> bool:
+        """Run the target's full inbound checks (enabled, hours, blacklist, rate
+        limit). On a block: speak its message, record the outcome, return True.
+        No config for the target means no rules to apply, as at answer time."""
+        config = await get_call_execution_config_by_template_id(str(target.id))
+        if not config:
+            return False
+        caller = (
+            (self.lead.payload or {}).get("customer_mobile_number", "")
+            if self.lead
+            else ""
+        )
+        policy = await check_inbound_policy(config, caller)
+        if policy.allowed:
+            return False
+        logger.info(
+            f"[IVR] connect to {target.name} blocked: {policy.reason} "
+            f"(call {self.agent.call_sid})"
+        )
+        self._persist_outcome(
+            BLOCKED_OUTCOME,
+            {
+                "block_reason": policy.reason,
+                "block_action": policy.action.value if policy.action else None,
+                "block_message": policy.message,
+                "blocked_template_id": str(target.id),
+            },
+        )
+        if policy.message:
+            await self._play(policy.message, wait=True)
+        return True
+
+    async def _connect_failed(self, reason: str) -> Tuple[str, Optional[str]]:
+        """A connect that cannot happen for a configuration reason: log, record
+        a non-retryable outcome, tell the caller, end."""
+        logger.error(f"[IVR] connect failed on call {self.agent.call_sid}: {reason}")
+        track_error(self.errors, f"IVR connect failed: {reason}")
+        self._persist_outcome(IVR_ERROR_OUTCOME, {})
+        await self._play(CONNECT_FAILED_MESSAGE, wait=True)
+        return (_END, None)
+
+    async def _prepare_handoff(self) -> None:
+        """Leave the call ready for the target's pipeline: in-flight writes
+        drained (so a stale snapshot can't land after the target's), and the
+        menu's transcript carried into the call record, which end_conversation
+        seeds from prior_generation_messages."""
+        await self._drain_bg_tasks()
+        source = self.agent.template.name if self.agent.template else "ivr"
+        target = self.handoff.template.name if self.handoff else ""
+        self.agent.prior_generation_messages.extend(self.transcript)
+        self.agent.prior_generation_messages.append(
+            {
+                "role": "system",
+                "content": (
+                    f"[call connected from IVR template '{source}' to agent "
+                    f"template '{target}']"
+                ),
+            }
+        )
 
     # ── audio + dtmf I/O (reuses ivr/selection.py primitives) ───────────────
 
